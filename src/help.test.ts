@@ -59,7 +59,7 @@ describe("helpLines", () => {
 
   test("the detail screen's help lists its keys, including the ones to leave", () => {
     const keys = keysOf("detail");
-    for (const key of ["↑↓", "j", "k", "space", "b", "g", "G", "o", "s", "P", "e", "esc", "q", "h", "?", "wheel"]) {
+    for (const key of ["↑↓", "j", "k", "space", "b", "g", "G", "o", "s", "P", "e", "esc", "q", "h", "?", "wheel", "tab", "enter", "c"]) {
       expect(keys).toContain(key);
     }
   });

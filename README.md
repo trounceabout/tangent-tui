@@ -221,13 +221,16 @@ Your login needs permission to update issues for a change to succeed, and the br
 
 ### Detail screen
 
-Shows the issue's status, priority, estimate, due date, assignee, project and labels, then the description and the comment threads (oldest first, replies indented under their parent).
+Shows the issue's status, priority, estimate, due date, assignee, project and labels, then two panels: **Description** and **Comments**. Comments are grouped into threads (oldest first), drawn as a tree so each reply sits under the comment it answers. Fold the whole Comments panel with `c`, or pick a thread with `Tab` and fold it to its first comment (`+3 replies`) with `Enter`.
 
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | Scroll a line |
 | `Space` / `PgDn`, `b` / `PgUp` | Scroll a page |
 | `g` / `G` | Top / bottom |
+| `Tab` / `Shift+Tab` | Pick the next / previous comment thread |
+| `Enter` | Fold / unfold the picked thread |
+| `c` | Fold / unfold the Comments panel |
 | `o` | Open the issue in the browser |
 | `Esc` / `q` / `h` / `←` | Back to the list |
 
@@ -239,6 +242,8 @@ The mouse works alongside the keys.
 |---|---|
 | List: click an issue | Open its detail screen |
 | List: click a status header | Fold / unfold the group |
+| Detail screen: click the Comments title | Fold / unfold the Comments panel |
+| Detail screen: click a thread's first comment | Pick the thread and fold / unfold it (a click elsewhere in a thread only picks it) |
 | List, detail screen, help: wheel | Scroll (the list scrolls without moving the highlight) |
 | View settings panel: click an option | Flip it. Click outside the panel to close it |
 | Edit panel: click outside it | Cancel |

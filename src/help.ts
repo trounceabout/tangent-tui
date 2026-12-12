@@ -80,6 +80,14 @@ const DETAIL_HELP: Section[] = [
     ],
   },
   {
+    title: "Comments",
+    entries: [
+      ["tab ⇧tab", "pick a thread"],
+      ["enter", "fold the thread"],
+      ["c", "fold comments"],
+    ],
+  },
+  {
     title: "Open",
     entries: [["o", "open in browser"]],
   },
@@ -93,7 +101,10 @@ const DETAIL_HELP: Section[] = [
   },
   {
     title: "Mouse",
-    entries: [["wheel", "scroll"]],
+    entries: [
+      ["wheel", "scroll"],
+      ["click", "fold / pick"],
+    ],
   },
   {
     title: "Leave",
