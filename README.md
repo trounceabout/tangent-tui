@@ -221,13 +221,16 @@ Your login needs permission to update issues for a change to succeed, and the br
 
 ### Detail screen
 
-Shows the issue's status, priority, estimate, due date, assignee, project and labels, then the description and the comment threads (oldest first, replies indented under their parent).
+Shows the issue's status, priority, estimate, due date, assignee, project and labels, then two panels: **Description** and **Comments**. Comments are grouped into threads (oldest first), drawn as a tree so each reply sits under the comment it answers. Fold the whole Comments panel with `c`, or pick a thread with `Tab` and fold it to its first comment (`+3 replies`) with `Enter`.
 
 | Key | Action |
 |---|---|
 | `↑` `↓` / `j` `k` | Scroll a line |
 | `Space` / `PgDn`, `b` / `PgUp` | Scroll a page |
 | `g` / `G` | Top / bottom |
+| `Tab` / `Shift+Tab` | Pick the next / previous comment thread |
+| `Enter` | Fold / unfold the picked thread |
+| `c` | Fold / unfold the Comments panel |
 | `o` | Open the issue in the browser |
 | `Esc` / `q` / `h` / `←` | Back to the list |
 
