@@ -350,10 +350,20 @@ export function relativeTime(iso: string, now: Date = new Date()): string {
 
 // One line of the body. "row" is a line inside a panel: a thread gutter (tree lines,
 // fold glyph), the text, and an optional dim note after it ("+2 replies").
+// The tags say what a CLICK on the line does (see clickTarget): `panel` on a title,
+// `thread` on every row of a thread, `foldsThread` on the thread's first comment.
 export type DetailLine =
-  | { kind: "top"; title: string }
+  | { kind: "top"; title: string; panel: "description" | "comments" }
   | { kind: "bottom" }
-  | { kind: "row"; gutter: string; line: BodyLine; note?: string; selected: boolean };
+  | {
+      kind: "row";
+      gutter: string;
+      line: BodyLine;
+      note?: string;
+      selected: boolean;
+      thread?: string;
+      foldsThread?: boolean;
+    };
 
 // What the reader has chosen on screen (not data): is the comments panel open, which
 // threads are folded, which thread the cursor is on. Threads are named by id.
@@ -376,11 +386,20 @@ export function buildDetailLines(
   const lines: DetailLine[] = [];
   const threadStart = new Map<string, number>();
   const inner = Math.max(1, width - FRAME_COLUMNS);
-  const row = (line: BodyLine, gutter = "", selected = false, note?: string) =>
-    lines.push({ kind: "row", gutter, line, selected, ...(note ? { note } : {}) });
+  // `thread` (an id) marks the rows of a thread, so a click there can pick it.
+  const row = (line: BodyLine, gutter = "", selected = false, extra: { note?: string; thread?: string; foldsThread?: boolean } = {}) =>
+    lines.push({
+      kind: "row",
+      gutter,
+      line,
+      selected,
+      ...(extra.note ? { note: extra.note } : {}),
+      ...(extra.thread !== undefined ? { thread: extra.thread } : {}),
+      ...(extra.foldsThread ? { foldsThread: true } : {}),
+    });
 
   // ---- Description panel ----
-  lines.push({ kind: "top", title: "DESCRIPTION" });
+  lines.push({ kind: "top", title: "DESCRIPTION", panel: "description" });
   const description = renderMarkdown(detail.description, inner);
   if (description.length === 0) row({ text: "No description.", dim: true });
   for (const line of description) row(line);
@@ -388,7 +407,7 @@ export function buildDetailLines(
 
   // ---- Comments panel ----
   const count = `${detail.commentCount}${detail.moreComments ? "+" : ""}`;
-  lines.push({ kind: "top", title: `COMMENTS (${count}) ${view.commentsOpen ? "▾" : "▸"}` });
+  lines.push({ kind: "top", title: `COMMENTS (${count}) ${view.commentsOpen ? "▾" : "▸"}`, panel: "comments" });
   if (!view.commentsOpen) {
     lines.push({ kind: "bottom" });
     return { lines, threadStart };
@@ -411,29 +430,49 @@ export function buildDetailLines(
     // Each body line gets `gutter`; replies are drawn a step further in.
     const body = (comment: Comment, gutter: string) => {
       for (const line of renderMarkdown(comment.body, Math.max(1, inner - cols(gutter)), MAX_COMMENT_CHARS)) {
-        row(line, gutter, selected);
+        row(line, gutter, selected, { thread: thread.id });
       }
     };
 
-    if (thread.orphan) row({ text: "↳ reply to an older comment", dim: true }, "", selected);
+    if (thread.orphan) row({ text: "↳ reply to an older comment", dim: true }, "", selected, { thread: thread.id });
 
     // The thread's first comment. Its glyph says what Enter would do: ▾ open (fold it),
     // ▸ folded (unfold it), ● nothing to fold (no replies).
     const glyph = thread.replies.length === 0 ? "● " : folded ? "▸ " : "▾ ";
-    row(header(thread.root), glyph, selected, folded ? repliesNote(thread.replies.length) : undefined);
+    row(header(thread.root), glyph, selected, {
+      thread: thread.id,
+      foldsThread: true,
+      ...(folded ? { note: repliesNote(thread.replies.length) } : {}),
+    });
     // While replies follow, a vertical line runs down the left and joins them.
     body(thread.root, showReplies ? "│ " : "  ");
 
     if (!showReplies) continue;
     for (const [i, reply] of thread.replies.entries()) {
       const last = i === thread.replies.length - 1;
-      row(header(reply), last ? "└─ " : "├─ ", selected);
+      row(header(reply), last ? "└─ " : "├─ ", selected, { thread: thread.id });
       body(reply, last ? "   " : "│  ");
     }
   }
 
   lines.push({ kind: "bottom" });
   return { lines, threadStart };
+}
+
+// What a click on this line does. The COMMENTS title folds the panel (like c). A
+// thread's first comment picks the thread AND folds it (like tab to it, then enter).
+// Any other line of a thread only picks it, so a click while reading never hides text.
+// Folding is view state only: no click here ever changes anything in Linear.
+export type ClickTarget =
+  | { kind: "comments" }
+  | { kind: "thread"; id: string; fold: boolean }
+  | null;
+
+export function clickTarget(line: DetailLine | undefined): ClickTarget {
+  if (!line) return null;
+  if (line.kind === "top") return line.panel === "comments" ? { kind: "comments" } : null;
+  if (line.kind === "row" && line.thread !== undefined) return { kind: "thread", id: line.thread, fold: line.foldsThread === true };
+  return null;
 }
 
 // Cut `text` to at most `width` columns, ending in "…" when it was cut.

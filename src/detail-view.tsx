@@ -6,7 +6,7 @@
 // The comments panel folds (c), and so does each thread (tab / ⇧tab pick a thread,
 // enter folds it). The lines themselves are built in detail.ts (buildDetailLines).
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useInput, useWindowSize } from "ink";
 import type { Key } from "ink";
 import { expandBurst } from "./keys.ts";
@@ -14,7 +14,7 @@ import { WHEEL_LINES, useMouse } from "./mouse-context.ts";
 import { getAuthHeader } from "./auth/app-session.ts";
 import { cleanText, formatDue, formatEstimate, isFinished } from "./linear.ts";
 import type { Issue } from "./linear.ts";
-import { buildDetailLines, fetchIssueDetail, lineSegments, wrapText } from "./detail.ts";
+import { buildDetailLines, clickTarget, fetchIssueDetail, lineSegments, wrapText } from "./detail.ts";
 import type { IssueDetail, Segment } from "./detail.ts";
 import { PriorityGlyph, fitLabels } from "./components.tsx";
 import { openInBrowser } from "./open.ts";
@@ -75,6 +75,10 @@ export function DetailView({
   const [commentsOpen, setCommentsOpen] = useState(true);
   const [foldedThreads, setFoldedThreads] = useState<ReadonlySet<string>>(new Set());
   const [selectedThread, setSelectedThread] = useState<string | null>(null);
+  // Set by the KEYBOARD (tab, c) to ask for the picked thread to be scrolled into view.
+  // A click never sets it: the line you clicked is already on screen, and jumping away
+  // from under the pointer would be disorienting.
+  const revealRef = useRef(false);
 
   // Fetch this issue's description + comments when the view opens. `cancelled`
   // stops a slow reply from updating the screen after we've already closed.
@@ -135,14 +139,16 @@ export function DetailView({
   // comments panel opens first, since a cursor on hidden threads would be invisible.
   const moveThread = (step: 1 | -1) => {
     if (threads.length === 0) return;
+    revealRef.current = true;
     setCommentsOpen(true);
     const at = threads.findIndex((t) => t.id === selectedThread);
     const next = at === -1 ? (step === 1 ? 0 : threads.length - 1) : Math.max(0, Math.min(threads.length - 1, at + step));
     setSelectedThread(threads[next]?.id ?? null);
   };
-  // enter: fold / unfold the selected thread. Only threads with replies fold (● has none).
-  const toggleThread = () => {
-    const thread = threads.find((t) => t.id === selectedThread);
+  // enter (or a click on a thread's first line): fold / unfold a thread. Only threads
+  // with replies fold (● has none).
+  const toggleThread = (id = selectedThread) => {
+    const thread = threads.find((t) => t.id === id);
     if (!commentsOpen || !thread || thread.replies.length === 0) return;
     setFoldedThreads((folded) => {
       const next = new Set(folded);
@@ -156,6 +162,8 @@ export function DetailView({
   // it if it fits, otherwise its first line at the top. Runs after the render, so it
   // reads the line positions of the panel as it is NOW (it may have just opened).
   useEffect(() => {
+    if (!revealRef.current) return; // only the keyboard asks for this (see revealRef)
+    revealRef.current = false;
     if (selectedThread === null) return;
     const start = threadStart.get(selectedThread);
     if (start === undefined) return;
@@ -189,14 +197,33 @@ export function DetailView({
     // paste ("cc") is dropped there and can't toggle twice.
     else if (key.tab) moveThread(key.shift ? -1 : 1);
     else if (key.return) toggleThread();
-    else if (input === "c") setCommentsOpen((open) => !open);
+    else if (input === "c") {
+      revealRef.current = true; // reopening brings you back to the picked thread
+      setCommentsOpen((open) => !open);
+    }
   };
   // A chunk like "jjj" counts as three presses (see keys.ts).
   // isActive: switched OFF while the edit panel floats over this screen, so one keypress
   // never drives two things at once.
   // Wheel scrolls the body (only while this screen has the input: not under a panel).
+  // A left click on the body: map the screen row to a body line (the body starts right
+  // under the pinned header), then do what that line offers (see clickTarget).
+  const clickBody = (y: number) => {
+    const row = y - headerHeight;
+    if (row < 0 || row >= bodyHeight) return; // the header or the footer
+    const target = clickTarget(lines[shownTop + row]);
+    // A tab at the last thread changes nothing, so its reveal request may still be
+    // pending; a click must not trigger it.
+    revealRef.current = false;
+    if (target?.kind === "comments") setCommentsOpen((open) => !open);
+    else if (target?.kind === "thread") {
+      setSelectedThread(target.id);
+      if (target.fold) toggleThread(target.id);
+    }
+  };
   useMouse((event) => {
     if (event.kind === "wheel") scrollBy(event.direction === "up" ? -WHEEL_LINES : WHEEL_LINES);
+    else if (event.kind === "press" && event.button === "left") clickBody(event.y);
   }, inputActive);
 
   useInput(

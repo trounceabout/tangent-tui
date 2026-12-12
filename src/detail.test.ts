@@ -4,6 +4,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import {
   buildDetailLines,
+  clickTarget,
   fetchIssueDetail,
   lineSegments,
   lineText,
@@ -504,6 +505,25 @@ describe("buildDetailLines", () => {
         }
       }
     }
+  });
+
+  test("clickTarget: the COMMENTS title folds the panel, a thread's first comment folds it, its other lines pick it", () => {
+    const d = detail({ threads: [thread("ann", ["bob"]), thread("zed", [], true)], commentCount: 3 });
+    const { lines } = buildDetailLines(d, 40, OPEN);
+    const targetOf = (text: string) => clickTarget(lines.find((l) => lineText(l, 40).includes(text)));
+    expect(targetOf("COMMENTS")).toEqual({ kind: "comments" });
+    expect(targetOf("DESCRIPTION")).toBeNull();
+    expect(targetOf("The description.")).toBeNull();
+    expect(targetOf("ann ·")).toEqual({ kind: "thread", id: "ann", fold: true });
+    expect(targetOf("ann says")).toEqual({ kind: "thread", id: "ann", fold: false });
+    expect(targetOf("bob ·")).toEqual({ kind: "thread", id: "ann", fold: false });
+    expect(targetOf("bob says")).toEqual({ kind: "thread", id: "ann", fold: false });
+    expect(targetOf("↳ reply to an older comment")).toEqual({ kind: "thread", id: "zed", fold: false });
+    // The blank line between threads and the borders do nothing; nor does a miss.
+    const blank = lines[(buildDetailLines(d, 40, OPEN).threadStart.get("zed") ?? 0) - 1];
+    expect(clickTarget(blank)).toBeNull();
+    expect(clickTarget({ kind: "bottom" })).toBeNull();
+    expect(clickTarget(undefined)).toBeNull();
   });
 
   test("each line's segments are typed for styling: frame, title, gutter, content, note, mark", () => {

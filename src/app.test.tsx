@@ -521,6 +521,100 @@ describe("the detail screen's panels and threads", () => {
     app.unmount();
   });
 
+  // The screen row (0-based, as clicks use) that contains `text`.
+  const rowIndex = (app: Awaited<ReturnType<typeof startApp>>, text: string) =>
+    app.rowsOf().findIndex((row) => row.includes(text));
+
+  test("a click on the COMMENTS title folds the panel; another click opens it", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("COMMENTS (5) ▾");
+    await app.click(10, rowIndex(app, "COMMENTS (5)"));
+    await app.waitForText("COMMENTS (5) ▸");
+    expect(app.screen()).not.toContain("Bob replies");
+    await app.click(10, rowIndex(app, "COMMENTS (5)"));
+    await app.waitForText("COMMENTS (5) ▾", "Bob replies");
+    app.unmount();
+  });
+
+  test("a click on a thread's first comment picks it and folds it; another click unfolds it", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("Ann ·");
+    await app.click(10, rowIndex(app, "Ann ·"));
+    await app.waitForText("+2 replies");
+    expect(rowWith(app, "Ann ·")).toContain("│▌▸ Ann");
+    expect(app.screen()).not.toContain("Bob replies");
+    await app.click(10, rowIndex(app, "Ann ·"));
+    await app.waitForText("Bob replies");
+    expect(rowWith(app, "Ann ·")).toContain("│▌▾ Ann"); // still picked
+    app.unmount();
+  });
+
+  test("a click on any other line of a thread only picks it: nothing folds", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("Bob replies");
+    await app.click(10, rowIndex(app, "Bob replies"));
+    await app.waitFor(() => rowWith(app, "Ann ·").includes("│▌▾ Ann"));
+    expect(app.screen()).toContain("Bob replies");
+    expect(app.screen()).not.toContain("+2 replies"); // not folded
+    app.unmount();
+  });
+
+  test("a click never scrolls, even when the picked thread starts above the screen", async () => {
+    // 14 rows leave a 6-line body. At the bottom, 4 lines up, the screen shows Cat's
+    // reply but not Ann's first line, which is where tab would scroll to.
+    const app = await startApp({ rows: 14 });
+    await app.openDetail();
+    await app.press("G");
+    await app.press(KEY.k, KEY.k, KEY.k, KEY.k);
+    await app.waitForText("Cat replies too");
+    expect(app.screen()).not.toContain("Ann ·");
+    const footer = app.rowsOf().at(-1);
+
+    await app.click(10, rowIndex(app, "Cat replies too"));
+    await app.waitFor(() => rowWith(app, "Cat replies too").includes("│▌"));
+    await app.settle(); // proving the scroll does NOT happen, so a fixed wait is right
+    expect(app.rowsOf().at(-1)).toBe(footer);
+    expect(app.screen()).not.toContain("Ann ·");
+    app.unmount();
+  });
+
+  test("a click outside the edit panel only closes the panel: it doesn't also pick a thread underneath", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("Dan ·");
+    const danRow = rowIndex(app, "Dan ·");
+    await app.press("s");
+    await app.waitForText("Change status", "In Progress");
+    const g = panelGeometry(COLUMNS, ROWS, 8);
+    expect(danRow >= g.top + g.height).toBe(true); // Dan's line shows BELOW the panel
+
+    await app.click(10, danRow);
+    await app.waitFor(() => !app.screen().includes("Change status")); // the panel closed
+    await app.settle(); // proving the detail screen did NOT also react
+    expect(rowWith(app, "Dan ·")).toContain("│ ● Dan"); // not picked
+    expect(app.server.writes).toEqual([]);
+    app.unmount();
+  });
+
+  test("a click on the header or a description line does nothing", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    const before = app.screen();
+    await app.click(10, 0); // the issue id line
+    await app.click(10, rowIndex(app, "Line 1 ")); // a description line
+    await app.click(10, rowIndex(app, "DESCRIPTION")); // the description's title
+    await app.settle();
+    expect(app.screen()).toBe(before);
+    app.unmount();
+  });
+
   test("while the help or the edit panel is open, c doesn't reach the detail screen", async () => {
     const app = await startApp();
     await app.openDetail();
