@@ -101,7 +101,10 @@ const DETAIL_HELP: Section[] = [
   },
   {
     title: "Mouse",
-    entries: [["wheel", "scroll"]],
+    entries: [
+      ["wheel", "scroll"],
+      ["click", "fold / pick"],
+    ],
   },
   {
     title: "Leave",

@@ -242,6 +242,8 @@ The mouse works alongside the keys.
 |---|---|
 | List: click an issue | Open its detail screen |
 | List: click a status header | Fold / unfold the group |
+| Detail screen: click the Comments title | Fold / unfold the Comments panel |
+| Detail screen: click a thread's first comment | Pick the thread and fold / unfold it (a click elsewhere in a thread only picks it) |
 | List, detail screen, help: wheel | Scroll (the list scrolls without moving the highlight) |
 | View settings panel: click an option | Flip it. Click outside the panel to close it |
 | Edit panel: click outside it | Cancel |
