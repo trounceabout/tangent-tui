@@ -1,16 +1,18 @@
 // Tests for src/detail.ts: fetching an issue's detail, ordering comments, and
 // turning markdown-ish text into plain wrapped lines.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import {
-  buildBodyLines,
+  buildDetailLines,
   fetchIssueDetail,
+  lineSegments,
+  lineText,
   inline,
   relativeTime,
   renderMarkdown,
   wrapText,
 } from "./detail.ts";
-import type { IssueDetail } from "./detail.ts";
+import type { DetailViewState, IssueDetail, Thread } from "./detail.ts";
 import { BEL, ESC, hasControlChars, mockFetch } from "./testing.ts";
 
 let restore: (() => void) | undefined;
@@ -290,17 +292,43 @@ describe("fetchIssueDetail", () => {
         comment("a", "2026-11-02T00:00:00Z", null),
       ]),
     );
-    const { comments } = await fetchIssueDetail("k", "PD-1");
-    expect(comments.map((c) => c.author)).toEqual(["a", "r1", "r2", "b"]);
-    expect(comments.map((c) => c.isReply)).toEqual([false, true, true, false]);
+    const { threads, commentCount } = await fetchIssueDetail("k", "PD-1");
+    expect(threads.map((t) => t.root.author)).toEqual(["a", "b"]);
+    expect(threads.map((t) => t.replies.map((r) => r.author))).toEqual([["r1", "r2"], []]);
+    expect(threads.map((t) => t.id)).toEqual(["a", "b"]);
+    expect(threads.map((t) => t.orphan)).toEqual([false, false]);
+    expect(commentCount).toBe(4);
+  });
+
+  test("a reply to a reply joins the thread it belongs to, in time order", async () => {
+    restore = mockFetch(() =>
+      issueReply([
+        comment("deep", "2026-11-04T00:00:00Z", "r1"),
+        comment("r1", "2026-11-03T00:00:00Z", "a"),
+        comment("a", "2026-11-02T00:00:00Z", null),
+      ]),
+    );
+    const { threads } = await fetchIssueDetail("k", "PD-1");
+    expect(threads).toHaveLength(1);
+    expect(threads[0]?.replies.map((r) => r.author)).toEqual(["r1", "deep"]);
+  });
+
+  test("a parent loop in the data (A under B, B under A) ends instead of spinning, and drops nothing", async () => {
+    restore = mockFetch(() =>
+      issueReply([comment("A", "2026-11-02T00:00:00Z", "B"), comment("B", "2026-11-03T00:00:00Z", "A")]),
+    );
+    const { threads } = await fetchIssueDetail("k", "PD-1");
+    const authors = threads.flatMap((t) => [t.root.author, ...t.replies.map((r) => r.author)]);
+    expect(authors.sort()).toEqual(["A", "B"]);
   });
 
   test("keeps a reply whose parent wasn't fetched instead of dropping it", async () => {
     restore = mockFetch(() =>
       issueReply([comment("a", "2026-11-02T00:00:00Z", null), comment("orphan", "2026-11-03T00:00:00Z", "NOT-FETCHED")]),
     );
-    const { comments } = await fetchIssueDetail("k", "PD-1");
-    expect(comments.map((c) => c.author)).toEqual(["a", "orphan"]);
+    const { threads } = await fetchIssueDetail("k", "PD-1");
+    expect(threads.map((t) => t.root.author)).toEqual(["a", "orphan"]);
+    expect(threads.map((t) => t.orphan)).toEqual([false, true]);
   });
 
   test("author falls back: display name, then name, then bot name, then 'Unknown'", async () => {
@@ -311,8 +339,8 @@ describe("fetchIssueDetail", () => {
         comment("3", "2026-11-03T00:00:00Z", null, { user: null, botActor: null }),
       ]),
     );
-    const { comments } = await fetchIssueDetail("k", "PD-1");
-    expect(comments.map((c) => c.author)).toEqual(["Real Name", "Robo", "Unknown"]);
+    const { threads } = await fetchIssueDetail("k", "PD-1");
+    expect(threads.map((t) => t.root.author)).toEqual(["Real Name", "Robo", "Unknown"]);
   });
 
   test("reports when there are more comments than were fetched", async () => {
@@ -334,7 +362,7 @@ describe("fetchIssueDetail", () => {
       ),
     );
     const detail = await fetchIssueDetail("k", "PD-1");
-    const everything = JSON.stringify(detail) + buildBodyLines(detail, 40).map((l) => l.text).join("\n");
+    const everything = JSON.stringify(detail) + buildDetailLines(detail, 40, OPEN).lines.map((l) => lineText(l, 40)).join("\n");
     expect(hasControlChars(detail.description.replaceAll("\n", ""))).toBe(false);
     expect(detail.description).toContain("line two"); // newline kept
     expect(hasControlChars(everything.replaceAll("\n", ""))).toBe(false);
@@ -342,70 +370,146 @@ describe("fetchIssueDetail", () => {
 });
 
 // ---------------------------------------------------------------------------
-describe("buildBodyLines", () => {
+const OPEN: DetailViewState = { commentsOpen: true, foldedThreads: new Set(), selectedThread: null };
+
+describe("buildDetailLines", () => {
+  // Comment headers say how long ago; pin "now" so they always read the same.
+  beforeAll(() => setSystemTime(new Date(2026, 11, 12, 12, 0)));
+  afterAll(() => setSystemTime());
+
   const detail = (extra: Partial<IssueDetail> = {}): IssueDetail => ({
     description: "The description.",
     assignee: null,
     project: null,
     createdAt: "2026-11-01T00:00:00Z",
     updatedAt: "2026-11-02T00:00:00Z",
-    comments: [],
+    threads: [],
+    commentCount: 0,
     moreComments: false,
     ...extra,
   });
+  const say = (author: string, body: string) => ({ author, createdAt: "2026-11-02T00:00:00Z", body });
+  const thread = (id: string, replies: string[] = [], orphan = false): Thread => ({
+    id,
+    root: say(id, `${id} says`),
+    replies: replies.map((r) => say(r, `${r} says`)),
+    orphan,
+  });
+  const draw = (d: IssueDetail, view: Partial<DetailViewState> = {}, w = 40) =>
+    buildDetailLines(d, w, { ...OPEN, ...view }).lines.map((l) => lineText(l, w));
 
-  test("has a description section and a comments section", () => {
-    const lines = texts(buildBodyLines(detail(), 40));
-    expect(lines).toEqual(["DESCRIPTION", "The description.", "", "COMMENTS (0)", "No comments."]);
+  test("draws a bordered DESCRIPTION panel and a bordered COMMENTS panel", () => {
+    expect(draw(detail(), {}, 30)).toEqual([
+      "╭─ DESCRIPTION ──────────────╮",
+      "│ The description.           │",
+      "╰────────────────────────────╯",
+      "╭─ COMMENTS (0) ▾ ───────────╮",
+      "│ No comments.               │",
+      "╰────────────────────────────╯",
+    ]);
   });
 
   test("says so when there is no description", () => {
-    expect(texts(buildBodyLines(detail({ description: "" }), 40))[1]).toBe("No description.");
+    expect(draw(detail({ description: "" }))[1]).toContain("No description.");
   });
 
-  test("indents top-level comments by 2 and replies by 4, and marks replies with ↳", () => {
-    const lines = texts(
-      buildBodyLines(
-        detail({
-          comments: [
-            { author: "ann", createdAt: "2026-11-02T00:00:00Z", body: "first", isReply: false },
-            { author: "bob", createdAt: "2026-11-02T01:00:00Z", body: "second", isReply: true },
-          ],
-        }),
-        40,
-      ),
-    );
-    expect(lines).toContain("  first");
-    expect(lines).toContain("    second");
-    expect(lines.find((l) => l.startsWith("ann"))).toBeDefined();
-    expect(lines.find((l) => l.startsWith("↳ bob"))).toBeDefined();
-    expect(lines).toContain("COMMENTS (2)");
+  test("draws a thread as a tree: ├─ for each reply, └─ for the last, │ joining them", () => {
+    const lines = draw(detail({ threads: [thread("ann", ["bob", "cat"])], commentCount: 3 }), {}, 30);
+    expect(lines.slice(3, -1)).toEqual([
+      "╭─ COMMENTS (3) ▾ ───────────╮",
+      "│ ▾ ann · Nov 2, 2026        │",
+      "│ │ ann says                 │",
+      "│ ├─ bob · Nov 2, 2026       │",
+      "│ │  bob says                │",
+      "│ └─ cat · Nov 2, 2026       │",
+      "│    cat says                │",
+    ]);
   });
 
-  test("when older comments weren't fetched, the count gets a + and a note follows the heading", () => {
-    const lines = texts(
-      buildBodyLines(
-        detail({
-          moreComments: true,
-          comments: [{ author: "ann", createdAt: "2026-11-02T00:00:00Z", body: "hi", isReply: false }],
-        }),
-        40,
-      ),
-    );
-    const heading = lines.indexOf("COMMENTS (1+)");
+  test("a thread with no replies gets ● (nothing to fold) and no joining line", () => {
+    const lines = draw(detail({ threads: [thread("ann")], commentCount: 1 }));
+    expect(lines.find((l) => l.includes("ann ·"))).toStartWith("│ ● ann");
+    expect(lines.find((l) => l.includes("ann says"))).toStartWith("│   ann says");
+  });
+
+  test("a folded thread keeps its first comment, hides the replies and says how many", () => {
+    const d = detail({ threads: [thread("ann", ["bob", "cat"]), thread("dan", ["eve"])], commentCount: 5 });
+    const lines = draw(d, { foldedThreads: new Set(["ann", "dan"]) });
+    const text = lines.join("\n");
+    expect(text).toContain("▸ ann");
+    expect(text).toContain("+2 replies");
+    expect(text).toContain("+1 reply");
+    expect(text).toContain("ann says");
+    expect(text).not.toContain("bob");
+    expect(text).not.toContain("eve");
+    expect(lines.find((l) => l.includes("ann says"))).toStartWith("│   ann says"); // no line to join
+  });
+
+  test("a folded COMMENTS panel is exactly two lines: its title and its bottom", () => {
+    const d = detail({ threads: [thread("ann", ["bob"])], commentCount: 2 });
+    const lines = draw(d, { commentsOpen: false });
+    expect(lines.slice(3)).toEqual([
+      "╭─ COMMENTS (2) ▸ ─────────────────────╮",
+      "╰──────────────────────────────────────╯",
+    ]);
+  });
+
+  test("threadStart points at each thread's first line, and threads are a blank line apart", () => {
+    const d = detail({ threads: [thread("ann", ["bob"]), thread("dan")], commentCount: 3 });
+    const { lines, threadStart } = buildDetailLines(d, 40, OPEN);
+    const at = (id: string) => lines[threadStart.get(id) ?? -1];
+    expect(at("ann") && lineText(at("ann") ?? { kind: "bottom" }, 40)).toContain("ann ·");
+    expect(at("dan") && lineText(at("dan") ?? { kind: "bottom" }, 40)).toContain("dan ·");
+    expect(lines[(threadStart.get("dan") ?? 0) - 1]).toEqual({ kind: "row", gutter: "", line: { text: "" }, selected: false });
+  });
+
+  test("the selected thread, and only it, gets the bar on every one of its lines", () => {
+    const d = detail({ threads: [thread("ann", ["bob"]), thread("dan")], commentCount: 3 });
+    const { lines } = buildDetailLines(d, 40, { ...OPEN, selectedThread: "ann" });
+    const marked = lines.filter((l) => l.kind === "row" && l.selected).map((l) => lineText(l, 40));
+    expect(marked).toHaveLength(4); // ann's header + body, bob's header + body
+    expect(marked.every((l) => l.startsWith("│▌"))).toBe(true);
+    expect(marked.join("")).not.toContain("dan");
+  });
+
+  test("an orphan thread says the start of the conversation is missing", () => {
+    const lines = draw(detail({ threads: [thread("zed", [], true)], commentCount: 1 }));
+    const note = lines.findIndex((l) => l.includes("↳ reply to an older comment"));
+    expect(note).toBeGreaterThan(-1);
+    expect(lines[note + 1]).toContain("zed ·");
+  });
+
+  test("when older comments weren't fetched, the count gets a + and a note opens the panel", () => {
+    const lines = draw(detail({ moreComments: true, threads: [thread("ann")], commentCount: 1 }));
+    const heading = lines.findIndex((l) => l.includes("COMMENTS (1+)"));
     expect(heading).toBeGreaterThan(-1);
-    expect(lines[heading + 1]).toBe("… older comments not shown (press o)");
+    expect(lines[heading + 1]).toContain("… older comments not shown (press o)");
   });
 
-  test("no line is wider than the limit", () => {
+  test("every line is EXACTLY the width, so the right border lines up (CJK and emoji too)", () => {
     const long = "word ".repeat(80);
-    const lines = buildBodyLines(
-      detail({
-        description: long,
-        comments: [{ author: "ann", createdAt: "2026-11-02T00:00:00Z", body: long, isReply: true }],
-      }),
-      30,
-    );
-    for (const line of lines) expect(width(line.text)).toBeLessThanOrEqual(30);
+    const wide = "漢字かな🙂".repeat(20);
+    const d = detail({
+      description: `${long}\n${wide}`,
+      threads: [
+        { ...thread("ann", ["bob"]), root: say("ann".repeat(30), wide) },
+        { ...thread("dan", ["eve", "fay"]), replies: [say("eve", long), say("fay", wide)] },
+      ],
+      commentCount: 5,
+    });
+    for (const w of [12, 30, 41]) {
+      for (const folded of [new Set<string>(), new Set(["dan"])]) {
+        for (const line of draw(d, { foldedThreads: folded, selectedThread: "dan" }, w)) {
+          expect(width(line)).toBe(w);
+        }
+      }
+    }
+  });
+
+  test("each line's segments are typed for styling: frame, title, gutter, content, note, mark", () => {
+    const d = detail({ threads: [thread("ann", ["bob"])], commentCount: 2 });
+    const { lines } = buildDetailLines(d, 40, { ...OPEN, foldedThreads: new Set(["ann"]), selectedThread: "ann" });
+    const roles = new Set(lines.flatMap((l) => lineSegments(l, 40).map((s) => s.role)));
+    expect([...roles].sort()).toEqual(["content", "frame", "gutter", "mark", "note", "title"]);
   });
 });

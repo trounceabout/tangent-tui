@@ -15,7 +15,18 @@ export type Comment = {
   author: string;
   createdAt: string;
   body: string;
-  isReply: boolean; // a reply to another comment
+};
+
+// A conversation: the comment that started it, then every reply under it (oldest
+// first). `id` is the root comment's id, used as the thread's key on screen (folds and
+// the selection are tracked by it, not by position).
+export type Thread = {
+  id: string;
+  root: Comment;
+  replies: Comment[];
+  // The root is itself a reply to a comment we didn't fetch (an older one), so the
+  // start of this conversation is missing. Shown, never dropped.
+  orphan: boolean;
 };
 
 export type IssueDetail = {
@@ -24,7 +35,8 @@ export type IssueDetail = {
   project: string | null;
   createdAt: string;
   updatedAt: string;
-  comments: Comment[];
+  threads: Thread[];
+  commentCount: number; // every comment fetched, roots and replies
   moreComments: boolean; // there are more than we fetched
 };
 
@@ -86,17 +98,8 @@ export async function fetchIssueDetail(apiKey: string, identifier: string): Prom
   const issue = data.issue;
   if (!issue) throw new Error(`Issue ${cleanText(identifier)} was not found`);
 
-  // Linear returns comments newest-first and flat, so replies can end up under
-  // the wrong parent. Reorder like a conversation reads: oldest thread first,
-  // each followed by its own replies (also oldest first). ISO dates sort correctly
-  // as plain strings.
   const raw = issue.comments.nodes;
-  const byTime = (a: { createdAt: string }, b: { createdAt: string }) => a.createdAt.localeCompare(b.createdAt);
-  const threads = raw.filter((c) => c.parent === null).sort(byTime);
-  const ordered = threads.flatMap((top) => [top, ...raw.filter((c) => c.parent?.id === top.id).sort(byTime)]);
-  // A reply whose parent wasn't fetched (or a reply to a reply) must not vanish.
-  const placed = new Set(ordered.map((c) => c.id));
-  ordered.push(...raw.filter((c) => !placed.has(c.id)).sort(byTime));
+  const threads = groupThreads(raw);
 
   return {
     description: cleanMultiline(issue.description ?? ""),
@@ -104,14 +107,58 @@ export async function fetchIssueDetail(apiKey: string, identifier: string): Prom
     project: issue.project ? cleanText(issue.project.name) : null,
     createdAt: cleanText(issue.createdAt),
     updatedAt: cleanText(issue.updatedAt),
-    comments: ordered.map((c) => ({
-      author: cleanText(c.user?.displayName || c.user?.name || c.botActor?.name || "Unknown"),
-      createdAt: cleanText(c.createdAt),
-      body: cleanMultiline(c.body),
-      isReply: c.parent !== null,
+    threads: threads.map(({ root, replies }) => ({
+      id: cleanText(root.id),
+      root: toComment(root),
+      replies: replies.map(toComment),
+      orphan: root.parent !== null,
     })),
+    commentCount: raw.length,
     moreComments: issue.comments.pageInfo.hasNextPage,
   };
+}
+
+type RawComment = NonNullable<DetailData["issue"]>["comments"]["nodes"][number];
+
+// Clean one comment from the API (SECURITY: every string is someone else's text).
+const toComment = (c: RawComment): Comment => ({
+  author: cleanText(c.user?.displayName || c.user?.name || c.botActor?.name || "Unknown"),
+  createdAt: cleanText(c.createdAt),
+  body: cleanMultiline(c.body),
+});
+
+// Linear returns comments newest-first and flat. Group them into conversations that
+// read top to bottom: oldest thread first, each with its replies (also oldest first).
+// ISO dates sort correctly as plain strings.
+//
+// A comment's thread is its TOPMOST ancestor among the comments we fetched. So a reply
+// to a reply joins its thread, and a reply whose parent wasn't fetched starts its own
+// (orphan) thread instead of vanishing.
+function groupThreads(raw: RawComment[]): { root: RawComment; replies: RawComment[] }[] {
+  const byId = new Map(raw.map((c) => [c.id, c]));
+  const rootOf = (comment: RawComment): RawComment => {
+    // `seen` stops a loop in bad data (A's parent is B, B's parent is A) from
+    // spinning forever: we stop at the first comment we've already visited.
+    const seen = new Set<string>();
+    let current = comment;
+    while (current.parent && !seen.has(current.id)) {
+      seen.add(current.id);
+      const parent = byId.get(current.parent.id);
+      if (!parent) break; // parent not fetched: this one is the top we have
+      current = parent;
+    }
+    return current;
+  };
+
+  const byTime = (a: { createdAt: string }, b: { createdAt: string }) => a.createdAt.localeCompare(b.createdAt);
+  const groups = new Map<string, { root: RawComment; replies: RawComment[] }>();
+  for (const comment of [...raw].sort(byTime)) {
+    const root = rootOf(comment);
+    const group = groups.get(root.id) ?? { root, replies: [] };
+    if (comment !== root) group.replies.push(comment);
+    groups.set(root.id, group);
+  }
+  return [...groups.values()].sort((a, b) => byTime(a.root, b.root));
 }
 
 // ---------------------------------------------------------------------------
@@ -293,33 +340,154 @@ export function relativeTime(iso: string, now: Date = new Date()): string {
 }
 
 // ---------------------------------------------------------------------------
-// The whole scrolling body: description, then comments.
+// The whole scrolling body: two bordered panels, DESCRIPTION then COMMENTS.
+//
+// The borders are TEXT we produce here, not Ink's borderStyle, so every line of the
+// body is one entry in the list below. The screen scrolls by counting entries, so it
+// must know the exact height of everything; a border Ink drew would be invisible to
+// that count.
 // ---------------------------------------------------------------------------
-export function buildBodyLines(detail: IssueDetail, width: number): BodyLine[] {
-  const lines: BodyLine[] = [];
-  const section = (title: string) => lines.push({ text: title, bold: true, dim: true });
 
-  section("DESCRIPTION");
-  const description = renderMarkdown(detail.description, width);
-  if (description.length === 0) lines.push({ text: "No description.", dim: true });
-  else lines.push(...description);
+// One line of the body. "row" is a line inside a panel: a thread gutter (tree lines,
+// fold glyph), the text, and an optional dim note after it ("+2 replies").
+export type DetailLine =
+  | { kind: "top"; title: string }
+  | { kind: "bottom" }
+  | { kind: "row"; gutter: string; line: BodyLine; note?: string; selected: boolean };
 
-  lines.push({ text: "" });
-  section(`COMMENTS (${detail.comments.length}${detail.moreComments ? "+" : ""})`);
-  if (detail.comments.length === 0) lines.push({ text: "No comments.", dim: true });
+// What the reader has chosen on screen (not data): is the comments panel open, which
+// threads are folded, which thread the cursor is on. Threads are named by id.
+export type DetailViewState = {
+  commentsOpen: boolean;
+  foldedThreads: ReadonlySet<string>;
+  selectedThread: string | null;
+};
+
+// "│▌" + gutter + text + " │": the frame takes 4 columns, so text gets width − 4.
+const FRAME_COLUMNS = 4;
+
+export const repliesNote = (count: number) => `+${count} ${count === 1 ? "reply" : "replies"}`;
+
+export function buildDetailLines(
+  detail: IssueDetail,
+  width: number,
+  view: DetailViewState,
+): { lines: DetailLine[]; threadStart: Map<string, number> } {
+  const lines: DetailLine[] = [];
+  const threadStart = new Map<string, number>();
+  const inner = Math.max(1, width - FRAME_COLUMNS);
+  const row = (line: BodyLine, gutter = "", selected = false, note?: string) =>
+    lines.push({ kind: "row", gutter, line, selected, ...(note ? { note } : {}) });
+
+  // ---- Description panel ----
+  lines.push({ kind: "top", title: "DESCRIPTION" });
+  const description = renderMarkdown(detail.description, inner);
+  if (description.length === 0) row({ text: "No description.", dim: true });
+  for (const line of description) row(line);
+  lines.push({ kind: "bottom" });
+
+  // ---- Comments panel ----
+  const count = `${detail.commentCount}${detail.moreComments ? "+" : ""}`;
+  lines.push({ kind: "top", title: `COMMENTS (${count}) ${view.commentsOpen ? "▾" : "▸"}` });
+  if (!view.commentsOpen) {
+    lines.push({ kind: "bottom" });
+    return { lines, threadStart };
+  }
   // We fetch the NEWEST comments, so if there are more, the missing ones are older.
-  if (detail.moreComments) lines.push({ text: "… older comments not shown (press o)", dim: true });
+  if (detail.moreComments) row({ text: "… older comments not shown (press o)", dim: true });
+  if (detail.threads.length === 0) row({ text: "No comments.", dim: true });
 
-  for (const comment of detail.comments) {
-    lines.push({ text: "" });
-    const when = relativeTime(comment.createdAt);
-    lines.push({ text: `${comment.isReply ? "↳ " : ""}${comment.author}${when ? ` · ${when}` : ""}`, bold: true });
-    // Indent the comment body (replies a little further).
-    const indent = comment.isReply ? "    " : "  ";
-    for (const line of renderMarkdown(comment.body, width - indent.length, MAX_COMMENT_CHARS)) {
-      lines.push({ ...line, text: line.text === "" ? "" : indent + line.text });
+  for (const [index, thread] of detail.threads.entries()) {
+    if (index > 0 || detail.moreComments) row({ text: "" }); // a blank line between threads
+    const selected = view.selectedThread === thread.id;
+    const folded = view.foldedThreads.has(thread.id);
+    const showReplies = !folded && thread.replies.length > 0;
+    threadStart.set(thread.id, lines.length);
+
+    const header = (comment: Comment) => {
+      const when = relativeTime(comment.createdAt);
+      return { text: `${comment.author}${when ? ` · ${when}` : ""}`, bold: true };
+    };
+    // Each body line gets `gutter`; replies are drawn a step further in.
+    const body = (comment: Comment, gutter: string) => {
+      for (const line of renderMarkdown(comment.body, Math.max(1, inner - cols(gutter)), MAX_COMMENT_CHARS)) {
+        row(line, gutter, selected);
+      }
+    };
+
+    if (thread.orphan) row({ text: "↳ reply to an older comment", dim: true }, "", selected);
+
+    // The thread's first comment. Its glyph says what Enter would do: ▾ open (fold it),
+    // ▸ folded (unfold it), ● nothing to fold (no replies).
+    const glyph = thread.replies.length === 0 ? "● " : folded ? "▸ " : "▾ ";
+    row(header(thread.root), glyph, selected, folded ? repliesNote(thread.replies.length) : undefined);
+    // While replies follow, a vertical line runs down the left and joins them.
+    body(thread.root, showReplies ? "│ " : "  ");
+
+    if (!showReplies) continue;
+    for (const [i, reply] of thread.replies.entries()) {
+      const last = i === thread.replies.length - 1;
+      row(header(reply), last ? "└─ " : "├─ ", selected);
+      body(reply, last ? "   " : "│  ");
     }
   }
 
-  return lines;
+  lines.push({ kind: "bottom" });
+  return { lines, threadStart };
 }
+
+// Cut `text` to at most `width` columns, ending in "…" when it was cut.
+function fit(text: string, width: number): string {
+  if (width <= 0) return "";
+  if (cols(text) <= width) return text;
+  let out = "";
+  for (const ch of text) {
+    if (cols(out + ch) > width - 1) break;
+    out += ch;
+  }
+  return `${out}…`;
+}
+
+// One piece of a drawn line, and how to style it. The screen maps roles to colors.
+export type Segment = {
+  text: string;
+  role: "frame" | "title" | "mark" | "gutter" | "content" | "note";
+  bold?: boolean;
+  dim?: boolean;
+};
+
+// Spell one DetailLine out as pieces that together are EXACTLY `width` columns wide
+// (so the right border lines up). Used by the screen to draw and by tests to check.
+export function lineSegments(line: DetailLine, width: number): Segment[] {
+  if (line.kind === "bottom") return [{ text: `╰${"─".repeat(Math.max(0, width - 2))}╯`, role: "frame" }];
+  if (line.kind === "top") {
+    const title = fit(line.title, Math.max(0, width - 6));
+    const rest = Math.max(0, width - 5 - cols(title));
+    return [
+      { text: "╭─ ", role: "frame" },
+      { text: title, role: "title" },
+      { text: ` ${"─".repeat(rest)}╮`, role: "frame" },
+    ];
+  }
+
+  const room = Math.max(0, width - FRAME_COLUMNS - cols(line.gutter));
+  const text = fit(line.line.text, room);
+  const note = line.note ? fit(`  ${line.note}`, room - cols(text)) : "";
+  const pad = " ".repeat(Math.max(0, room - cols(text) - cols(note)));
+  const segments: Segment[] = [
+    { text: "│", role: "frame" },
+    // The selected thread gets a bar in the accent color down its left side.
+    { text: line.selected ? "▌" : " ", role: line.selected ? "mark" : "frame" },
+    { text: line.gutter, role: "gutter" },
+    { text, role: "content", ...(line.line.bold ? { bold: true } : {}), ...(line.line.dim ? { dim: true } : {}) },
+  ];
+  if (note) segments.push({ text: note, role: "note" });
+  segments.push({ text: `${pad} │`, role: "frame" });
+  return segments;
+}
+
+// The plain text of a line (tests, and anything that doesn't need colors).
+export const lineText = (line: DetailLine, width: number) =>
+  lineSegments(line, width)
+    .map((s) => s.text)
+    .join("");
