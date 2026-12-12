@@ -31,6 +31,18 @@ const ROWS = 30;
 // notice if the panel is drawn UNDER the screen or lets the screen show through it.
 const DESCRIPTION = Array.from({ length: 60 }, (_, i) => `Line ${i + 1} ${"=".repeat(60)}`).join("\n");
 
+// PD-7's comments, as Linear sends them (newest first, flat): a thread of three (Ann,
+// then replies from Bob and Cat), a lone comment from Dan, and a reply from Eve to an
+// older comment that wasn't fetched. They sit below the long description.
+const person = (name: string) => ({ name, displayName: name });
+const COMMENTS = [
+  { id: "c5", body: "Eve answers an older comment", createdAt: "2026-11-05T00:00:00Z", user: person("Eve"), botActor: null, parent: { id: "gone" } },
+  { id: "c4", body: "Dan is alone", createdAt: "2026-11-04T00:00:00Z", user: person("Dan"), botActor: null, parent: null },
+  { id: "c3", body: "Cat replies too", createdAt: "2026-11-03T12:00:00Z", user: person("Cat"), botActor: null, parent: { id: "c1" } },
+  { id: "c2", body: "Bob replies", createdAt: "2026-11-03T00:00:00Z", user: person("Bob"), botActor: null, parent: { id: "c1" } },
+  { id: "c1", body: "Ann opens a thread", createdAt: "2026-11-02T00:00:00Z", user: person("Ann"), botActor: null, parent: null },
+];
+
 // A tiny fake of Linear: one issue (PD-7) whose status, priority and estimate can be
 // changed, plus the detail and team-settings queries.
 // `labelled` gives every issue one label, so each row is two lines tall (title + labels).
@@ -96,7 +108,7 @@ function fakeLinear(extraIssues = 0, labelled = false) {
             updatedAt: "2026-11-02T00:00:00Z",
             assignee: null,
             project: null,
-            comments: { pageInfo: { hasNextPage: false }, nodes: [] },
+            comments: { pageInfo: { hasNextPage: false }, nodes: COMMENTS },
           },
         },
       };
@@ -416,6 +428,123 @@ describe("the edit panel floats over the detail screen", () => {
 });
 
 // ---------------------------------------------------------------------------
+describe("the detail screen's panels and threads", () => {
+  // The screen row that contains `text` (the body is drawn one line per row).
+  const rowWith = (app: Awaited<ReturnType<typeof startApp>>, text: string) =>
+    app.rowsOf().find((row) => row.includes(text)) ?? "";
+
+  test("comments are grouped into threads and drawn as a tree, in their own panel", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    expect(app.rowsOf()[6]).toContain("╭─ DESCRIPTION"); // the first body row
+    await app.press("G"); // to the bottom, where the comments are
+    await app.waitForText("Ann opens a thread");
+    expect(rowWith(app, "COMMENTS (5)")).toContain("╭─ COMMENTS (5) ▾");
+    expect(rowWith(app, "Ann ·")).toContain("│ ▾ Ann");
+    expect(rowWith(app, "Bob ·")).toContain("│ ├─ Bob");
+    expect(rowWith(app, "Cat ·")).toContain("│ └─ Cat");
+    expect(rowWith(app, "Dan ·")).toContain("│ ● Dan");
+    expect(app.screen()).toContain("↳ reply to an older comment");
+    app.unmount();
+  });
+
+  test("c folds the comments panel to its title; c again opens it", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("Bob replies");
+    await app.press("c");
+    await app.waitForText("COMMENTS (5) ▸");
+    expect(app.screen()).not.toContain("Bob replies");
+    await app.press("c");
+    await app.waitForText("COMMENTS (5) ▾", "Bob replies");
+    app.unmount();
+  });
+
+  test("tab picks the first thread and scrolls to it; enter folds it to '+2 replies' and back", async () => {
+    const app = await startApp();
+    await app.openDetail(); // at the top: the comments are far below
+    expect(app.screen()).not.toContain("Ann ·");
+    await app.press(KEY.tab);
+    await app.waitForText("Ann ·");
+    expect(rowWith(app, "Ann ·")).toContain("│▌▾ Ann"); // the cursor bar
+    expect(rowWith(app, "Bob ·")).toContain("│▌├─ Bob"); // on the whole thread
+
+    await app.press(KEY.enter);
+    await app.waitForText("+2 replies");
+    expect(rowWith(app, "Ann ·")).toContain("│▌▸ Ann");
+    expect(app.screen()).toContain("Ann opens a thread"); // the first comment stays
+    expect(app.screen()).not.toContain("Bob replies");
+
+    await app.press(KEY.enter);
+    await app.waitForText("Bob replies");
+    expect(app.screen()).not.toContain("+2 replies");
+    await app.press("G"); // Dan's thread is further down: it has no bar
+    expect(rowWith(app, "Dan ·")).toContain("│ ● Dan");
+    app.unmount();
+  });
+
+  test("⇧tab with nothing picked starts at the last thread; tab stops there", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press(KEY.shiftTab);
+    await app.waitForText("Eve ·");
+    expect(rowWith(app, "Eve ·")).toContain("│▌● Eve");
+    await app.press(KEY.tab); // already the last: stays
+    expect(rowWith(app, "Eve ·")).toContain("│▌● Eve");
+    await app.press(KEY.shiftTab); // up one, to Dan
+    expect(rowWith(app, "Dan ·")).toContain("│▌● Dan");
+    expect(rowWith(app, "Eve ·")).toContain("│ ● Eve");
+    app.unmount();
+  });
+
+  test("tab opens a folded comments panel, since a cursor on hidden threads would be invisible", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("c");
+    await app.press(KEY.tab);
+    await app.waitForText("COMMENTS (5) ▾");
+    expect(rowWith(app, "Ann ·")).toContain("│▌▾ Ann");
+    app.unmount();
+  });
+
+  test("a burst like \"ccc\" (a held key or a paste) doesn't toggle at all", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("COMMENTS (5) ▾");
+    // ONE chunk of three characters. An ODD count on purpose: if a burst were wrongly
+    // repeated, two toggles would land back on "open" and this test couldn't notice.
+    await app.press("ccc");
+    await app.settle(); // proving nothing happens, so a fixed wait is right here
+    expect(app.screen()).toContain("COMMENTS (5) ▾");
+    app.unmount();
+  });
+
+  test("while the help or the edit panel is open, c doesn't reach the detail screen", async () => {
+    const app = await startApp();
+    await app.openDetail();
+    await app.press("G");
+    await app.waitForText("COMMENTS (5) ▾");
+
+    await app.press("?");
+    await app.waitForText("Keyboard help");
+    await app.press("c");
+    await app.press(KEY.esc);
+    expect(app.screen()).not.toContain("Keyboard help");
+    expect(app.screen()).toContain("COMMENTS (5) ▾");
+
+    await app.press("s");
+    await app.waitForText("Change status", "In Progress");
+    await app.press("c");
+    await app.press(KEY.esc);
+    expect(app.screen()).not.toContain("Change status");
+    expect(app.screen()).toContain("COMMENTS (5) ▾");
+    app.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
 describe("the edit panel floats over the list", () => {
   test("it covers part of the list; the rest stays visible; Esc closes only the panel", async () => {
     const app = await startApp();
@@ -519,6 +648,10 @@ describe("the ? help panel", () => {
     await app.press("?");
     expect(app.screen()).toContain("Keyboard help");
     expect(app.screen()).toContain("On an issue's detail screen");
+    expect(app.screen()).toContain("pick a thread");
+    // The detail help is taller than this 30-row pane, so the help scrolls: its last
+    // section (how to leave) is one G away.
+    await app.press("G");
     expect(app.screen()).toContain("back to the board");
 
     await app.press(KEY.j, KEY.j); // must NOT scroll the detail screen underneath

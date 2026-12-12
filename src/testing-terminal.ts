@@ -17,7 +17,7 @@ import { ESC } from "./testing.ts";
 const ANSI = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]`, "g");
 
 // Keys, as the bytes a terminal sends.
-export const KEY = { enter: "\r", esc: ESC, down: `${ESC}[B`, up: `${ESC}[A`, j: "j", k: "k", q: "q", space: " " };
+export const KEY = { enter: "\r", esc: ESC, down: `${ESC}[B`, up: `${ESC}[A`, j: "j", k: "k", q: "q", space: " ", tab: "\t", shiftTab: `${ESC}[Z` };
 export const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Ink needs a stdin that looks like a terminal: isTTY, and raw mode it can switch on.
